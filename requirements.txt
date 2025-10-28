@@ -3,8 +3,9 @@ Flask==3.0.0
 Werkzeug==3.0.1
 python-dotenv==1.0.0
 
-# Kafka Dependencies
-kafka-python==2.0.2
+# Redis Queue Dependencies (replaces Kafka)
+redis==5.0.1
+rq==1.15.1
 
 # WebSocket Dependencies (for Transcription-Service)
 websockets==12.0

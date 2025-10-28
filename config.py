@@ -5,11 +5,13 @@ load_dotenv()
 
 class Config:
     """Shared configuration for Audio-Gateway and Transcription-Service"""
-    
-    # Kafka Configuration
-    KAFKA_BOOTSTRAP_SERVERS = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092')
-    KAFKA_TOPIC_AUDIO = os.getenv('KAFKA_TOPIC_AUDIO', 'audio-transcription')
-    KAFKA_CONSUMER_GROUP = os.getenv('KAFKA_CONSUMER_GROUP', 'transcription-workers')
+
+    # Redis Configuration (replaces Kafka)
+    REDIS_HOST = os.getenv('REDIS_HOST', 'localhost')
+    REDIS_PORT = int(os.getenv('REDIS_PORT', 6379))
+    REDIS_DB = int(os.getenv('REDIS_DB', 0))
+    REDIS_PASSWORD = os.getenv('REDIS_PASSWORD', None)
+    REDIS_QUEUE_NAME = os.getenv('REDIS_QUEUE_NAME', 'audio-transcription')
     
     # File Handling
     UPLOAD_FOLDER = os.getenv('UPLOAD_FOLDER', '/tmp/audio')
@@ -32,3 +34,15 @@ class Config:
     def ensure_upload_folder(cls):
         """Create upload folder if it doesn't exist"""
         os.makedirs(cls.UPLOAD_FOLDER, exist_ok=True)
+
+    @classmethod
+    def get_redis_connection(cls):
+        """Get Redis connection with configuration from environment"""
+        import redis
+        return redis.Redis(
+            host=cls.REDIS_HOST,
+            port=cls.REDIS_PORT,
+            db=cls.REDIS_DB,
+            password=cls.REDIS_PASSWORD,
+            decode_responses=False  # RQ handles encoding
+        )

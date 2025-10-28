@@ -4,8 +4,9 @@ import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify
 from werkzeug.utils import secure_filename
-from kafka import KafkaProducer
-from kafka.errors import KafkaError
+from redis import Redis
+from rq import Queue
+from rq.exceptions import NoSuchJobError
 import logging
 from config import Config
 
@@ -24,24 +25,21 @@ def create_app(testing=False):
     
     # Ensure upload folder exists
     Config.ensure_upload_folder()
-    
-    # Initialize Kafka Producer
+
+    # Initialize Redis Queue
     if not testing:
         try:
-            producer = KafkaProducer(
-                bootstrap_servers=Config.KAFKA_BOOTSTRAP_SERVERS,
-                value_serializer=lambda v: json.dumps(v).encode('utf-8'),
-                acks='all',  # Wait for all replicas to acknowledge
-                retries=3,
-                retry_backoff_ms=1000
-            )
-            app.kafka_producer = producer
-            logger.info(f"Kafka Producer connected to {Config.KAFKA_BOOTSTRAP_SERVERS}")
+            redis_conn = Config.get_redis_connection()
+            queue = Queue(Config.REDIS_QUEUE_NAME, connection=redis_conn)
+            app.redis_queue = queue
+            app.redis_conn = redis_conn
+            logger.info(f"Redis Queue connected to {Config.REDIS_HOST}:{Config.REDIS_PORT}")
         except Exception as e:
-            logger.error(f"Failed to connect to Kafka: {e}")
+            logger.error(f"Failed to connect to Redis: {e}")
             raise
     else:
-        app.kafka_producer = None  # Will be mocked in tests
+        app.redis_queue = None  # Will be mocked in tests
+        app.redis_conn = None
 
     def allowed_file(filename):
         """Check if uploaded file has allowed extension"""
@@ -78,23 +76,23 @@ def create_app(testing=False):
             
             # Generate unique request ID
             request_id = str(uuid.uuid4())
-            
-            # Create Kafka message (replaces Celery task)
-            message = {
-                "file_path": filepath,
-                "original_filename": filename,
-                "request_id": request_id,
-                "timestamp": datetime.now().isoformat(),
-                "file_size_bytes": os.path.getsize(filepath)
-            }
-            
-            # Send to Kafka (replaces celery_app.send_task)
-            if app.kafka_producer:
-                future = app.kafka_producer.send(Config.KAFKA_TOPIC_AUDIO, value=message)
-                # Wait for send to complete (with timeout)
-                record_metadata = future.get(timeout=10)
-                logger.info(f"Message sent to Kafka topic {record_metadata.topic}, partition {record_metadata.partition}, offset {record_metadata.offset}")
-            
+
+            # Enqueue job to Redis Queue (replaces Kafka)
+            if app.redis_queue:
+                from transcription_service import process_transcription_job
+
+                job = app.redis_queue.enqueue(
+                    process_transcription_job,
+                    filepath=filepath,
+                    original_filename=filename,
+                    request_id=request_id,
+                    job_id=request_id,  # Use request_id as job_id for tracking
+                    job_timeout='1h',  # Timeout for long transcriptions
+                    result_ttl=86400,  # Keep results for 24h
+                    failure_ttl=86400  # Keep failures for 24h
+                )
+                logger.info(f"Job enqueued to Redis Queue: {request_id} (Job: {job.id})")
+
             logger.info(f"Audio file queued for transcription: {request_id}")
             return jsonify({
                 "message": "Audio file queued for transcription",
@@ -102,57 +100,82 @@ def create_app(testing=False):
                 "original_filename": filename
             }), 202
             
-        except KafkaError as e:
-            logger.error(f"Kafka error: {e}")
-            # Clean up file if Kafka send failed
-            if os.path.exists(filepath):
-                os.remove(filepath)
-            return jsonify({"error": "Service temporarily unavailable. Please try again later."}), 503
-            
         except Exception as e:
-            logger.error(f"Unexpected error during upload: {e}")
+            logger.error(f"Error during upload: {e}")
             # Clean up file if processing failed
             if 'filepath' in locals() and os.path.exists(filepath):
                 os.remove(filepath)
-            return jsonify({"error": "Internal server error"}), 500
+
+            # Check if it's a Redis connection error
+            if 'redis' in str(type(e).__name__.lower()) or 'connection' in str(e).lower():
+                return jsonify({"error": "Service temporarily unavailable. Please try again later."}), 503
+            else:
+                return jsonify({"error": "Internal server error"}), 500
 
     @app.route('/health', methods=['GET'])
     def health_check():
-        """Health check endpoint (migrated from original)"""
+        """Health check endpoint"""
         health_status = {"status": "Audio-Gateway is healthy"}
-        
-        # Add Kafka connectivity check
-        if app.kafka_producer:
+
+        # Add Redis connectivity check
+        if app.redis_conn:
             try:
-                # Quick check if Kafka is responsive
-                metadata = app.kafka_producer.partitions_for(Config.KAFKA_TOPIC_AUDIO)
-                if metadata is not None:
-                    health_status["kafka"] = "connected"
-                else:
-                    health_status["kafka"] = "topic_not_found"
-            except Exception:
-                health_status["kafka"] = "disconnected"
+                # Quick ping to check if Redis is responsive
+                app.redis_conn.ping()
+                health_status["redis"] = "connected"
+                health_status["queue_length"] = len(app.redis_queue)
+            except Exception as e:
+                health_status["redis"] = "disconnected"
+                health_status["error"] = str(e)
         else:
-            health_status["kafka"] = "testing_mode"
-            
+            health_status["redis"] = "testing_mode"
+
         return jsonify(health_status), 200
 
     @app.route('/status/<request_id>', methods=['GET'])
     def get_status(request_id):
         """Get processing status for a request ID"""
-        # This is a placeholder - in a full implementation, you might query
-        # a status store or the Transcription-Service directly
-        return jsonify({
-            "request_id": request_id,
-            "message": "Connect to WebSocket for real-time updates",
-            "websocket_url": f"ws://{Config.WEBSOCKET_HOST}:{Config.WEBSOCKET_PORT}"
-        }), 200
+        from rq.job import Job
+
+        try:
+            # Try to fetch the job from Redis
+            job = Job.fetch(request_id, connection=app.redis_conn)
+
+            response = {
+                "request_id": request_id,
+                "status": job.get_status(),
+                "created_at": job.created_at.isoformat() if job.created_at else None,
+                "started_at": job.started_at.isoformat() if job.started_at else None,
+                "ended_at": job.ended_at.isoformat() if job.ended_at else None,
+                "websocket_url": f"ws://{Config.WEBSOCKET_HOST}:{Config.WEBSOCKET_PORT}"
+            }
+
+            # Add result if job is finished
+            if job.is_finished:
+                response["result"] = "Check WebSocket for full transcription results"
+
+            # Add error if job failed
+            if job.is_failed:
+                response["error"] = job.exc_info
+
+            return jsonify(response), 200
+
+        except NoSuchJobError:
+            return jsonify({
+                "request_id": request_id,
+                "status": "not_found",
+                "message": "Job not found. It may have expired or never existed.",
+                "websocket_url": f"ws://{Config.WEBSOCKET_HOST}:{Config.WEBSOCKET_PORT}"
+            }), 404
+        except Exception as e:
+            logger.error(f"Error fetching job status: {e}")
+            return jsonify({"error": "Failed to fetch job status"}), 500
 
     @app.teardown_appcontext
-    def close_kafka_producer(error):
-        """Cleanup Kafka producer on app teardown"""
-        if hasattr(app, 'kafka_producer') and app.kafka_producer:
-            app.kafka_producer.close()
+    def close_redis_connection(error):
+        """Cleanup Redis connection on app teardown"""
+        if hasattr(app, 'redis_conn') and app.redis_conn:
+            app.redis_conn.close()
 
     return app
 
@@ -160,7 +183,7 @@ def main():
     """Entry point for running the Audio-Gateway"""
     app = create_app(testing=False)
     logger.info(f"Starting Audio-Gateway on {Config.GATEWAY_HOST}:{Config.GATEWAY_PORT}")
-    logger.info(f"Kafka Topic: {Config.KAFKA_TOPIC_AUDIO}")
+    logger.info(f"Redis Queue: {Config.REDIS_QUEUE_NAME} @ {Config.REDIS_HOST}:{Config.REDIS_PORT}")
     logger.info(f"Upload Folder: {Config.UPLOAD_FOLDER}")
     
     app.run(
